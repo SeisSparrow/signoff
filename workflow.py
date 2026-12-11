@@ -1,0 +1,144 @@
+"""Sign-off: a spend needs a human approval, and is charged exactly once.
+
+Workflow:  plan -> ask for approval -> WAIT (durable) -> charge -> reconcile
+
+Two ideas:
+1. The approval is a ticket = sha256(run id | action | amount). The workflow only
+   accepts an approval whose ticket matches the action it is about to run, so
+   "approve A, execute B" is refused.
+2. The same ticket is the idempotency key of the charge. If the process dies after
+   the billing call but before the result is recorded, the activity runs again on
+   restart, sends the same key, and billing returns the first charge.
+"""
+import hashlib
+import json
+import logging
+import os
+import time
+import urllib.request
+from datetime import timedelta
+
+from dapr.ext.workflow import DaprWorkflowContext, WorkflowActivityContext, when_any
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("signoff")
+
+BILLING_URL = os.environ.get("BILLING_URL", "http://localhost:5002")
+PENDING_DIR = "pending"
+APPROVAL_EVENT = "approval"
+MAX_APPROVAL_ATTEMPTS = 3
+
+
+def make_ticket(run_id: str, action: str, amount_usd: float) -> str:
+    """Deterministic, so the workflow gets the same value on every replay."""
+    text = f"{run_id}|{action}|{amount_usd:.2f}"
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _post_json(url: str, body: dict) -> dict:
+    request = urllib.request.Request(
+        url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"}
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.loads(response.read())
+
+
+def _get_json(url: str) -> dict:
+    with urllib.request.urlopen(url, timeout=10) as response:
+        return json.loads(response.read())
+
+
+# ── Activities ───────────────────────────────────────────────────────────────
+
+def plan_activity(ctx: WorkflowActivityContext, goal: str) -> dict:
+    """Turn the goal into one spend request. Sample data: no LLM, no real cloud."""
+    logger.info(f"PLAN: goal = {goal!r}")
+    return {"action": "start_gpu_vm:T4:1h", "amount_usd": 0.63, "reason": goal}
+
+
+def request_approval_activity(ctx: WorkflowActivityContext, request: dict) -> None:
+    """Publish what needs approval. Overwrites the same file, so a retry is harmless."""
+    os.makedirs(PENDING_DIR, exist_ok=True)
+    path = os.path.join(PENDING_DIR, request["run_id"] + ".json")
+    with open(path, "w") as f:
+        json.dump(request, f, indent=2)
+    logger.info(
+        f"WAITING FOR APPROVAL: run {request['run_id']} wants to run "
+        f"{request['action']} for ${request['amount_usd']:.2f}. Safe to kill the app now."
+    )
+
+
+def charge_activity(ctx: WorkflowActivityContext, charge: dict) -> dict:
+    """Call billing with the ticket as idempotency key, then pause before returning.
+
+    The pause is the dangerous window: money is already taken, the workflow does not
+    know yet. Kill the app here. On restart this activity runs again from the top.
+    """
+    result = _post_json(BILLING_URL + "/charge", {
+        "key": charge["ticket"], "action": charge["action"], "amount_usd": charge["amount_usd"],
+    })
+    if result["duplicate"]:
+        logger.info(f"CHARGE: billing already has ticket {charge['ticket']}; no second charge "
+                    f"(attempt {result['attempts']}).")
+    else:
+        logger.info(f"CHARGE: charged ${charge['amount_usd']:.2f} with ticket {charge['ticket']}.")
+    delay = int(os.environ.get("CRASH_DELAY_SECONDS", "10"))
+    logger.info(f"CHARGE: recording the result takes ~{delay}s. KILL THE APP NOW to test "
+                f"a crash after the money moved (POST /crash/kill).")
+    time.sleep(delay)
+    return result
+
+
+def reconcile_activity(ctx: WorkflowActivityContext, ticket: str) -> dict:
+    ledger = _get_json(BILLING_URL + "/charges")
+    mine = [c for c in ledger["charges"] if c["key"] == ticket]
+    summary = {
+        "charges_for_this_run": len(mine),
+        "charge_attempts_for_this_run": mine[0]["attempts"] if mine else 0,
+        "amount_usd": mine[0]["amount_usd"] if mine else 0,
+    }
+    logger.info(f"RECONCILE: {summary}")
+    return summary
+
+
+# ── Workflow ─────────────────────────────────────────────────────────────────
+
+def signoff_workflow(ctx: DaprWorkflowContext, goal: str):
+    run_id = ctx.instance_id
+
+    plan = yield ctx.call_activity(plan_activity, input=goal)
+    ticket = make_ticket(run_id, plan["action"], plan["amount_usd"])
+
+    yield ctx.call_activity(request_approval_activity, input={
+        "run_id": run_id, "action": plan["action"], "amount_usd": plan["amount_usd"],
+        "reason": plan["reason"],
+    })
+
+    timeout = ctx.create_timer(timedelta(minutes=60))
+    approver = None
+    refused = []
+    for _ in range(MAX_APPROVAL_ATTEMPTS):
+        approval_event = ctx.wait_for_external_event(APPROVAL_EVENT)
+        winner = yield when_any([approval_event, timeout])
+        if winner == timeout:
+            return {"status": "expired", "run_id": run_id, "refused": refused}
+        approval = approval_event.get_result()
+        if approval.get("ticket") == ticket:
+            approver = approval.get("approver")
+            break
+        # Approved something else (different action or amount): do not spend.
+        refused.append(approval)
+
+    if approver is None:
+        return {"status": "refused", "run_id": run_id, "refused": refused}
+
+    charge = yield ctx.call_activity(charge_activity, input={
+        "ticket": ticket, "action": plan["action"], "amount_usd": plan["amount_usd"],
+    })
+    summary = yield ctx.call_activity(reconcile_activity, input=ticket)
+
+    return {
+        "status": "completed", "run_id": run_id, "approved_by": approver, "ticket": ticket,
+        "action": plan["action"], "amount_usd": plan["amount_usd"],
+        "refused_approvals": refused, "billing": summary,
+    }
