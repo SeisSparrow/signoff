@@ -12,7 +12,7 @@ Three terminals, all in this folder.
 
 ## Terminal 3: drive it
     # 1. start a run
-    curl -s -X POST localhost:5001/signoff/start -H 'Content-Type: application/json' -d '{"goal":"run the eval on a T4","id":"run-01"}'
+    curl -s -X POST localhost:5001/signoff/start -H 'Content-Type: application/json' -d '{"goal":"run the nightly eval on a T4 for 1 hour","id":"run-01"}'
     curl -s localhost:5001/signoff/pending/run-01
 
     # 2. KILL #1 while it waits for approval, then restart Terminal 2 (same command)
@@ -46,3 +46,13 @@ curl -s localhost:5001/signoff/audit/run-03 | python3 -m json.tool
 
 One row per approval attempt: the refused $6.30 one (`accepted: false`, nothing charged) and the
 accepted $0.63 one (`charged_usd: 0.63`, `charge_attempts: 2` if you killed the app after the charge).
+
+## Planning agent (CrewAI)
+
+The plan step is a CrewAI agent that calls Gemini. Before starting terminal 2, put a key in the
+environment:
+
+    export GEMINI_API_KEY=...
+
+Without a key the app still runs and uses the fallback plan (T4, 1 hour); `planned_by` in the
+pending request and the final status says which one was used. The agent takes about 5 seconds.

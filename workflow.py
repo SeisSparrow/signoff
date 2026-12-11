@@ -22,6 +22,7 @@ from datetime import timedelta
 from dapr.ext.workflow import DaprWorkflowContext, WorkflowActivityContext, when_any
 
 import audit
+import planner
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("signoff")
@@ -54,9 +55,15 @@ def _get_json(url: str) -> dict:
 # ── Activities ───────────────────────────────────────────────────────────────
 
 def plan_activity(ctx: WorkflowActivityContext, goal: str) -> dict:
-    """Turn the goal into one spend request. Sample data: no LLM, no real cloud."""
+    """Ask the CrewAI planning agent for one spend request (see planner.py).
+
+    Runs once per run: the result is saved in the workflow history, so a restart does
+    not call the LLM again and the plan cannot change while an approval is pending.
+    """
     logger.info(f"PLAN: goal = {goal!r}")
-    return {"action": "start_gpu_vm:T4:1h", "amount_usd": 0.63, "reason": goal}
+    plan = planner.make_plan(goal)
+    logger.info(f"PLAN: {plan['action']} for ${plan['amount_usd']:.2f}, planned by {plan['planned_by']}.")
+    return plan
 
 
 def request_approval_activity(ctx: WorkflowActivityContext, request: dict) -> None:
@@ -128,7 +135,7 @@ def signoff_workflow(ctx: DaprWorkflowContext, goal: str):
 
     yield ctx.call_activity(request_approval_activity, input={
         "run_id": run_id, "action": plan["action"], "amount_usd": plan["amount_usd"],
-        "reason": plan["reason"],
+        "reason": plan["reason"], "planned_by": plan["planned_by"],
     })
     yield ctx.call_activity(audit_activity, input={
         "kind": "request", "run_id": run_id, "goal": goal,
@@ -171,5 +178,6 @@ def signoff_workflow(ctx: DaprWorkflowContext, goal: str):
     return {
         "status": "completed", "run_id": run_id, "approved_by": approver, "ticket": ticket,
         "action": plan["action"], "amount_usd": plan["amount_usd"],
+        "planned_by": plan["planned_by"], "reason": plan["reason"],
         "refused_approvals": refused, "billing": summary,
     }

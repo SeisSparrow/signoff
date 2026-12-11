@@ -3,8 +3,8 @@
 An agent that has to ask before it spends money, and that charges exactly once even if it is
 killed in the middle.
 
-Built at Durable Agents Hack Day (San Francisco, 2026-12-11) on **Diagrid Catalyst** (Dapr
-Workflow) and **Relate by Neo4j**.
+Built at Durable Agents Hack Day (San Francisco, 2026-12-11) with **CrewAI** (the planning
+agent), **Diagrid Catalyst** (Dapr Workflow) and **Relate by Neo4j**.
 
 ## The problem
 
@@ -26,6 +26,12 @@ plan -> ask for approval -> WAIT (durable, up to 60 min) -> charge -> reconcile
                  each step also writes one fact to an audit graph
 ```
 
+- **A CrewAI agent makes the plan, and is not trusted with the money.** It reads the goal and a
+  price list and picks a machine and a number of hours. The amount is computed in code from the
+  price list, not by the LLM. If the agent names a machine that is not on the list, the plan is
+  rejected and a fixed fallback is used (this happened during testing: it answered `g4dn.xlarge`).
+- **The plan is made once.** Its result is saved in the workflow history, so after a crash the LLM
+  is not asked again and the amount cannot change while an approval is pending.
 - **The approval is bound to the action.** A ticket is `sha256(run id | action | amount)`. The
   approver states the action and amount they saw; the workflow only continues if that ticket equals
   the ticket of the action it is about to run. Approving $6.30 does not unlock a $0.63 charge, and
@@ -41,15 +47,17 @@ plan -> ask for approval -> WAIT (durable, up to 60 min) -> charge -> reconcile
 
 | Tool | Used for | File |
 |---|---|---|
+| CrewAI | One planning agent (Gemini as the model) that turns the goal into a machine and a number of hours. Runs inside the first workflow activity. | `planner.py` |
 | Diagrid Catalyst (Dapr Workflow) | The whole run is one durable workflow. Completed activities are not re-run after a crash; the human approval is a durable wait on an external event with a timer. | `workflow.py`, `main.py` |
 | Relate by Neo4j | Embedded graph file `audit.rl` for the audit trail. All writes are `MERGE`, so a retried activity does not create duplicates. | `audit.py` |
 
-Not used: CrewAI and Nasiko. The plan step returns fixed sample data; there is no LLM call.
+Not used: Nasiko. The app is not deployed there and has no Nasiko traces.
 
 ## Run it
 
-Needs Python 3.12+, `uv`, and the Diagrid CLI logged in to Catalyst. Three terminals, all in this
-folder. Full steps are in [RUN.md](RUN.md).
+Needs Python 3.12+, `uv`, the Diagrid CLI logged in to Catalyst, and a Gemini API key in
+`GEMINI_API_KEY` for the planning agent (without a key the app still runs and uses the fallback
+plan). Three terminals, all in this folder. Full steps are in [RUN.md](RUN.md).
 
 ```bash
 # terminal 1: fake billing service (stays up the whole time)
@@ -64,9 +72,10 @@ uv run diagrid dev run -f signoff.yaml --project signoff --approve
 Terminal 3. Use a new run id each time.
 
 ```bash
-# 1. start a run; it plans, then waits for approval
+# 1. start a run; the agent plans (about 5 s), then the run waits for approval.
+#    Check what it wants:  curl -s localhost:5001/signoff/pending/run-04
 curl -s -X POST localhost:5001/signoff/start -H 'Content-Type: application/json' \
-  -d '{"goal":"run the nightly eval on a T4","id":"run-04"}'
+  -d '{"goal":"run the nightly eval on a T4 for 1 hour","id":"run-04"}'
 
 # 2. KILL #1, while waiting for approval. Then re-run the terminal 2 command.
 curl -s -X POST localhost:5001/crash/kill
@@ -92,7 +101,7 @@ What to expect:
 
 | Check | Expected |
 |---|---|
-| After kill #1 | The same run is still waiting. Plan and approval request are not repeated. |
+| After kill #1 | The same run is still waiting. The plan is not made again: no second LLM call. |
 | Wrong-amount approval | Listed under `refused_approvals`; no charge. |
 | After kill #2 | `charges_for_this_run: 1`, `charge_attempts_for_this_run: 2`. Billing saw two calls and charged once. |
 | Final status | `COMPLETED`, same run id from start to end. |
@@ -102,7 +111,7 @@ What to expect:
 
 | Step | Re-run after a crash? | Why a re-run is harmless |
 |---|---|---|
-| plan | No, once completed (result is in workflow history) | Returns fixed data |
+| plan (CrewAI) | No, once completed (result is in workflow history) | If killed mid-step the LLM is asked again, but nothing has been approved or charged yet |
 | request approval | Only if killed mid-step | Overwrites the same file |
 | wait for approval | The wait itself survives; no step re-runs | Event and timer are held by Diagrid |
 | charge | **Yes, if killed before its result is saved** | Billing dedupes on the ticket |
@@ -121,7 +130,10 @@ What to expect:
 ## Known limits
 
 - Billing is a local fake service. No real cloud, no real money.
-- The plan is fixed sample data: one action, $0.63. No LLM.
+- The agent only chooses among three sample machines (T4, A10, A100) with sample prices, 1 to 8
+  hours. One agent, no tools, one spend per run.
+- If the model is unreachable or returns an invalid choice, the run continues with the fallback
+  plan (T4, 1 hour) and says so in `planned_by`. A human still has to approve it.
 - Exactly-once depends on the billing side honouring the idempotency key. The workflow alone gives
   at-least-once for activities.
 - The approver is a name in the request body; there is no login. The ticket proves *what* was
@@ -130,11 +142,13 @@ What to expect:
   step until that activity re-runs.
 - The pause after the charge (`CRASH_DELAY_SECONDS`, default 25) exists only to make kill #2 easy to
   hit by hand.
+- CrewAI telemetry and tracing are switched off in `planner.py`.
 - Tested on one laptop with Diagrid's local dev mode; not deployed.
 
 ## Built today vs. taken from elsewhere
 
 Everything in this repo was written on 2026-12-11. The Dapr Workflow setup (`WorkflowRuntime`,
 `DaprWorkflowClient`, the `diagrid dev run` yaml) follows the pattern of Diagrid's
-[catalyst-quickstarts](https://github.com/diagridio/catalyst-quickstarts). The ticket check, the
-idempotent charge, the fake billing service, the kill endpoint and the audit graph are new.
+[catalyst-quickstarts](https://github.com/diagridio/catalyst-quickstarts). The planning
+agent, the ticket check, the idempotent charge, the fake billing service, the kill endpoint and
+the audit graph are new.
