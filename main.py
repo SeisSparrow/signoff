@@ -11,7 +11,9 @@ from dapr.ext.workflow import WorkflowRuntime, DaprWorkflowClient
 from workflow import (
     APPROVAL_EVENT, PENDING_DIR, make_ticket, signoff_workflow,
     plan_activity, request_approval_activity, charge_activity, reconcile_activity,
+    audit_activity,
 )
+import audit
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("signoff.api")
@@ -24,6 +26,7 @@ workflow_runtime.register_activity(plan_activity)
 workflow_runtime.register_activity(request_approval_activity)
 workflow_runtime.register_activity(charge_activity)
 workflow_runtime.register_activity(reconcile_activity)
+workflow_runtime.register_activity(audit_activity)
 workflow_runtime.start()
 
 workflow_client = DaprWorkflowClient()
@@ -79,6 +82,16 @@ def status(run_id: str):
     if state.serialized_output:
         output = json.loads(state.serialized_output)
     return {"run_id": run_id, "status": str(state.runtime_status), "output": output}
+
+
+@app.get("/signoff/audit/{run_id}")
+def audit_trail(run_id: str):
+    """Who approved this spend, for how much, and what was actually charged.
+    Answered by one Cypher query over the audit graph."""
+    rows = audit.who_approved(run_id)
+    if not rows:
+        raise HTTPException(status_code=404, detail="no audit trail for this run")
+    return {"run_id": run_id, "trail": rows}
 
 
 @app.post("/crash/kill")

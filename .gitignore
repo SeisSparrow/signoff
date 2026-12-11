@@ -4,3 +4,6 @@ __pycache__/
 pending/
 .env
 .diagrid/
+*.rl
+*.rl-*
+*.rl.*

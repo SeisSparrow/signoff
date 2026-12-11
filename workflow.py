@@ -1,6 +1,7 @@
 """Sign-off: a spend needs a human approval, and is charged exactly once.
 
 Workflow:  plan -> ask for approval -> WAIT (durable) -> charge -> reconcile
+Each step also writes one fact to an audit graph (audit.py, Relate by Neo4j).
 
 Two ideas:
 1. The approval is a ticket = sha256(run id | action | amount). The workflow only
@@ -19,6 +20,8 @@ import urllib.request
 from datetime import timedelta
 
 from dapr.ext.workflow import DaprWorkflowContext, WorkflowActivityContext, when_any
+
+import audit
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("signoff")
@@ -82,7 +85,7 @@ def charge_activity(ctx: WorkflowActivityContext, charge: dict) -> dict:
                     f"(attempt {result['attempts']}).")
     else:
         logger.info(f"CHARGE: charged ${charge['amount_usd']:.2f} with ticket {charge['ticket']}.")
-    delay = int(os.environ.get("CRASH_DELAY_SECONDS", "10"))
+    delay = int(os.environ.get("CRASH_DELAY_SECONDS", "25"))
     logger.info(f"CHARGE: recording the result takes ~{delay}s. KILL THE APP NOW to test "
                 f"a crash after the money moved (POST /crash/kill).")
     time.sleep(delay)
@@ -101,6 +104,20 @@ def reconcile_activity(ctx: WorkflowActivityContext, ticket: str) -> dict:
     return summary
 
 
+def audit_activity(ctx: WorkflowActivityContext, event: dict) -> None:
+    """Write one fact into the audit graph (Relate). Every write is a MERGE, so running
+    this twice after a crash leaves the graph unchanged."""
+    kind = event["kind"]
+    if kind == "request":
+        audit.record_request(event["run_id"], event["goal"], event["action"], event["amount_usd"])
+    elif kind == "decision":
+        audit.record_decision(event["run_id"], event["ticket"], event["approver"],
+                              event["action"], event["amount_usd"], event["accepted"])
+    elif kind == "charge":
+        audit.record_charge(event["run_id"], event["ticket"], event["amount_usd"], event["attempts"])
+    logger.info(f"AUDIT: wrote {kind} for run {event['run_id']} to the graph.")
+
+
 # ── Workflow ─────────────────────────────────────────────────────────────────
 
 def signoff_workflow(ctx: DaprWorkflowContext, goal: str):
@@ -113,6 +130,10 @@ def signoff_workflow(ctx: DaprWorkflowContext, goal: str):
         "run_id": run_id, "action": plan["action"], "amount_usd": plan["amount_usd"],
         "reason": plan["reason"],
     })
+    yield ctx.call_activity(audit_activity, input={
+        "kind": "request", "run_id": run_id, "goal": goal,
+        "action": plan["action"], "amount_usd": plan["amount_usd"],
+    })
 
     timeout = ctx.create_timer(timedelta(minutes=60))
     approver = None
@@ -123,7 +144,13 @@ def signoff_workflow(ctx: DaprWorkflowContext, goal: str):
         if winner == timeout:
             return {"status": "expired", "run_id": run_id, "refused": refused}
         approval = approval_event.get_result()
-        if approval.get("ticket") == ticket:
+        accepted = approval.get("ticket") == ticket
+        yield ctx.call_activity(audit_activity, input={
+            "kind": "decision", "run_id": run_id, "ticket": approval.get("ticket"),
+            "approver": approval.get("approver"), "action": approval.get("action"),
+            "amount_usd": approval.get("amount_usd"), "accepted": accepted,
+        })
+        if accepted:
             approver = approval.get("approver")
             break
         # Approved something else (different action or amount): do not spend.
@@ -136,6 +163,10 @@ def signoff_workflow(ctx: DaprWorkflowContext, goal: str):
         "ticket": ticket, "action": plan["action"], "amount_usd": plan["amount_usd"],
     })
     summary = yield ctx.call_activity(reconcile_activity, input=ticket)
+    yield ctx.call_activity(audit_activity, input={
+        "kind": "charge", "run_id": run_id, "ticket": ticket,
+        "amount_usd": summary["amount_usd"], "attempts": summary["charge_attempts_for_this_run"],
+    })
 
     return {
         "status": "completed", "run_id": run_id, "approved_by": approver, "ticket": ticket,

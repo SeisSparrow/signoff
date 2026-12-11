@@ -34,3 +34,15 @@ Three terminals, all in this folder.
     curl -s localhost:5002/charges                        # charge_count 1, charge_attempts 2
 
 Use a new id (run-02, ...) for every new run. Delete billing.db to reset the ledger.
+
+## Audit graph (Relate by Neo4j)
+
+Each run writes `Goal -> SpendRequest <- Approval -> Charge` into `audit.rl` (a local Relate file).
+After a run finishes, ask who approved it:
+
+```bash
+curl -s localhost:5001/signoff/audit/run-03 | python3 -m json.tool
+```
+
+One row per approval attempt: the refused $6.30 one (`accepted: false`, nothing charged) and the
+accepted $0.63 one (`charged_usd: 0.63`, `charge_attempts: 2` if you killed the app after the charge).
