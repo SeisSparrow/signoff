@@ -18,6 +18,20 @@ import audit
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("signoff.api")
 
+
+class _DropYieldLines(logging.Filter):
+    """Hide the workflow library's per-step 'Orchestrator yielded' lines.
+
+    They print twice for every step and bury this app's own PLAN / WAITING /
+    CHARGE lines. Everything else from the library still prints.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return "Orchestrator yielded" not in record.getMessage()
+
+
+logging.getLogger("durabletask-worker").addFilter(_DropYieldLines())
+
 app = FastAPI()
 
 workflow_runtime = WorkflowRuntime()
